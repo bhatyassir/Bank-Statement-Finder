@@ -30,7 +30,7 @@ import re
 import shutil
 import time
 
-VERSION = '1.1'
+VERSION = '1.2'
 
 FILE_TYPES = {
     'pdf': ('.pdf',),
