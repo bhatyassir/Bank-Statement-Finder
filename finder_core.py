@@ -48,6 +48,7 @@ DEFAULTS = {
     'timeout': 60,                   # seconds allowed for one file
     'max_mb': 300,                   # bigger files are not opened
     'pages': 4,                      # PDF pages read (the first ones are enough to tell)
+    'report': True,                  # write the CSV report into the destination
 }
 
 NOT_SURE_FOLDER = '(not sure)'
@@ -1088,23 +1089,27 @@ REPORT_COLUMNS = ['Result', 'Bank', 'Certainty', 'Type', 'Score', 'Rows with dat
 def run(source, dest, opts, emit, stop):
     """Looks through `source`, copies the statements into `dest`, writes a report. `emit(event)` gets progress events:
         ('phase', text)  ('walk', files so far)  ('total', n)  ('progress', done, total, name)  ('found', record)  ('done', summary)
+    `source` is one folder or a list of folders (e.g. every drive), searched in one go so identical files are copied once.
     `stop` is a threading.Event; set it to stop early. Returns the summary dict."""
     o = dict(DEFAULTS)
     o.update(opts or {})
-    source, dest = os.path.abspath(source), os.path.abspath(dest)
+    sources = [os.path.abspath(x) for x in source] if isinstance(source, (list, tuple)) else [os.path.abspath(source)]
+    source = sources[0] if len(sources) == 1 else sources
+    dest = os.path.abspath(dest)
     t0 = time.time()
     s = {'source': source, 'dest': dest, 'dry_run': bool(o['dry_run']), 'files': 0, 'read': 0, 'statements': 0, 'not_sure': 0,
          'cards': 0, 'locked': 0, 'scanned': 0, 'not_statements': 0, 'unreadable': 0, 'copied': 0, 'duplicates': 0,
          'by_bank': {}, 'seconds': 0.0, 'stopped': False, 'report': '', 'folder_problems': []}
     exts = tuple(e for k in o['kinds'] for e in FILE_TYPES.get(k, ()))
-    exclude = [dest] if _inside(dest, source) else []
+    exclude = [dest] if any(_inside(dest, x) for x in sources) else []
 
     emit(('phase', 'Looking for files ...'))
     files, problems = [], []
-    for item in walk_files(source, exts, o['skip_system'], exclude, stop, problems):
-        files.append(item)
-        if len(files) % 400 == 0:
-            emit(('walk', len(files)))
+    for src in sources:
+        for item in walk_files(src, exts, o['skip_system'], exclude, stop, problems):
+            files.append(item)
+            if len(files) % 400 == 0:
+                emit(('walk', len(files)))
     emit(('walk', len(files)))
     s['files'] = len(files)
     s['folder_problems'] = problems[:200]
@@ -1152,13 +1157,14 @@ def run(source, dest, opts, emit, stop):
     s['stopped'] = stop.is_set()
     s['seconds'] = round(time.time() - t0, 1)
 
-    try:
-        os.makedirs(_lp(dest), exist_ok=True)
-        s['report'] = os.path.join(dest, 'Statement Finder report ' + time.strftime('%Y-%m-%d_%H%M%S') + '.csv')
-        write_report(s['report'], records, source)
-    except OSError as exc:
-        s['report'] = ''
-        s['folder_problems'].append(f'report not written: {exc}')
+    if o['report']:
+        try:
+            os.makedirs(_lp(dest), exist_ok=True)
+            s['report'] = os.path.join(dest, 'Statement Finder report ' + time.strftime('%Y-%m-%d_%H%M%S') + '.csv')
+            write_report(s['report'], records, source)
+        except OSError as exc:
+            s['report'] = ''
+            s['folder_problems'].append(f'report not written: {exc}')
     emit(('done', s))
     return s
 
@@ -1178,7 +1184,8 @@ def write_report(path, records, source):
                 result = {'unreadable': 'Could not be read', 'too_big': 'Too big, not opened'}.get(v, v)
                 bank = ''
             why = r['error'] or '; '.join(r['reasons'])
+            where = os.path.dirname(os.path.relpath(r['path'], source)) or '.' if isinstance(source, str) else os.path.dirname(r['path'])
             w.writerow([result, bank, pretty.get(v, '-'), 'Credit card' if r.get('kind') == 'card' and v in ('statement', 'likely') else
                         ('Bank account' if v in ('statement', 'likely') else ''), r['score'] or '', r['rows'] or '', r['name'],
-                        os.path.dirname(os.path.relpath(r['path'], source)) or '.', r['target'], why, round(r['size'] / 1024),
+                        where, r['target'], why, round(r['size'] / 1024),
                         time.strftime('%d-%m-%Y', time.localtime(r['mtime'])) if r['mtime'] else ''])

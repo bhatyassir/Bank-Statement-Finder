@@ -799,17 +799,22 @@ class Window(unittest.TestCase):
         import statement_finder as sf
         self.sf = sf
         self.d = tempfile.mkdtemp(prefix='sf_gui_')
+        import headless as hl
+        self.hl = hl
         self.patches = [mock.patch.object(sf, 'SETTINGS_DIR', os.path.join(self.d, 'cfg')),
                         mock.patch.object(sf, 'SETTINGS_FILE', os.path.join(self.d, 'cfg', 's.json')),
-                        mock.patch.object(sf, 'CRASH_FILE', os.path.join(self.d, 'cfg', 'crash.log'))]
+                        mock.patch.object(hl, 'SETTINGS_DIR', os.path.join(self.d, 'cfg')),
+                        mock.patch.object(hl, 'CRASH_FILE', os.path.join(self.d, 'cfg', 'crash.log')),
+                        mock.patch.object(hl, 'downloads_folder', lambda: os.path.join(self.d, 'Downloads'))]
         for p in self.patches:
             p.start()
-        self.app = sf.App(self.root)
+        self.app = sf.App(self.root, ask_on_start=False)
 
     def tearDown(self):
         for p in self.patches:
             p.stop()
         try:
+            self.app.cancel_poll()
             self.root.destroy()
         except Exception:
             pass
@@ -832,57 +837,120 @@ class Window(unittest.TestCase):
         self.app.source.set(src)
         self.app.dest.set(os.path.join(self.d, 'dest'))
         self.app._start()
-        self.assertEqual(str(self.app.stop_btn['state']), 'normal')
-        self.assertEqual(str(self.app.start_btn['state']), 'disabled')
+        self.assertEqual((str(self.app.go_btn['text']), self.app.running), ('Stop', True))
         self.assertTrue(self.pump(lambda: self.app.result is not None), 'the search did not finish')
         self.assertEqual((self.app.sure, self.app.not_sure, self.app.copied), (2, 0, 2))
         rows_ = {self.app.tree.item(i, 'values')[0]: self.app.tree.item(i, 'values') for i in self.app.tree.get_children()}
         self.assertEqual(set(rows_), {'HDFC Bank', 'State Bank of India', 'All banks'})
-        self.assertEqual(str(self.app.start_btn['state']), 'normal')
-        self.assertEqual((str(self.app.stop_btn['state']), str(self.app.open_btn['state']), str(self.app.report_btn['state'])), ('disabled', 'normal', 'normal'))
-        self.assertIn('2 look like bank statements', self.app.status.get())
+        self.assertEqual(str(self.app.go_btn['text']), 'Start search')
+        self.assertEqual((str(self.app.open_btn['state']), str(self.app.report_btn['state'])), ('normal', 'normal'))
+        self.assertIn('2 statements found', self.app.status.get())
         self.assertTrue(os.path.isfile(os.path.join(self.d, 'dest', 'HDFC Bank', 'h.rpt')))
         self.assertTrue(os.path.isfile(self.sf.SETTINGS_FILE), 'the folders are remembered')
 
-    def test_it_will_not_start_with_bad_input(self):
-        with mock.patch.object(self.sf.messagebox, 'showwarning') as warn:
-            self.app._start()                                                          # nothing chosen
-            self.app.source.set(self.d)
-            self.app._start()                                                          # no destination
-            self.app.dest.set(self.d)
-            self.app._start()                                                          # the same folder
-            self.app.dest.set(os.path.join(self.d, 'x'))
-            for v in self.app.kind_vars.values():
-                v.set(False)
-            self.app._start()                                                          # no file type
-        self.assertEqual(warn.call_count, 4)
-        self.assertFalse(self.app.running)
-        self.assertFalse(os.path.exists(os.path.join(self.d, 'x')))
-
-    def test_cleared_spinbox_falls_back_cleanly(self):
+    def test_the_copies_go_to_downloads_by_default(self):
+        self.assertEqual(self.app.dest.get(), os.path.join(self.d, 'Downloads', 'Statement Finder'))
         src = os.path.join(self.d, 'src')
         write(os.path.join(src, 'h.txt'), statement('hdfc'))
         self.app.source.set(src)
-        self.app.dest.set(os.path.join(self.d, 'dest'))
-        self.app.workers.set('')                                       # simulate clearing Spinbox
-        self.app.timeout.set('')
         self.app._start()
         self.assertTrue(self.pump(lambda: self.app.result is not None), 'the search did not finish')
-        self.assertEqual(self.app.sure, 1)
-        self.assertGreaterEqual(self.app.workers.get(), 1)
-        self.assertGreaterEqual(self.app.timeout.get(), 10)
+        self.assertTrue(os.path.isfile(os.path.join(self.d, 'Downloads', 'Statement Finder', 'HDFC Bank', 'h.txt')))
 
-    def test_cli_run_mode(self):
+    def test_the_folder_dialog_opens_first_and_starts_the_search(self):
+        src = os.path.join(self.d, 'src')
+        write(os.path.join(src, 'h.txt'), statement('hdfc'))
+        with mock.patch.object(self.sf.filedialog, 'askdirectory', return_value=src) as ask:
+            self.app._pick_and_start()
+        ask.assert_called_once()
+        self.assertTrue(self.app.running)
+        self.assertTrue(self.pump(lambda: self.app.result is not None), 'the search did not finish')
+        self.assertEqual(self.app.sure, 1)
+
+    def test_cancelling_the_folder_dialog_starts_nothing(self):
+        with mock.patch.object(self.sf.filedialog, 'askdirectory', return_value=''):
+            self.app._pick_and_start()
+        self.assertFalse(self.app.running)
+
+    def test_it_will_not_start_with_bad_input(self):
+        with mock.patch.object(self.sf.messagebox, 'showwarning') as warn:
+            self.app.source.set(os.path.join(self.d, 'missing'))
+            self.app._start()                                                          # not a folder
+            self.app.source.set(self.d)
+            self.app.dest.set(self.d)
+            self.app._start()                                                          # the same folder
+        self.assertEqual(warn.call_count, 2)
+        self.assertFalse(self.app.running)
+
+    def test_headless_mode(self):
         src = os.path.join(self.d, 'cli_src')
         dest = os.path.join(self.d, 'cli_dest')
         write(os.path.join(src, 'h.txt'), statement('hdfc'))
-        with mock.patch.object(sys, 'argv', ['sf', '--run', src, dest]):
-            self.sf.main()
-        self.assertTrue(os.path.isfile(os.path.join(dest, 'HDFC Bank', 'h.txt')))
-        with mock.patch.object(sys, 'argv', ['sf', '--run', src, src]):
+        for flag in ('--headless', '--run'):
+            shutil.rmtree(dest, ignore_errors=True)
+            with mock.patch.object(sys, 'argv', ['sf', flag, src, dest]):
+                with self.assertRaises(SystemExit) as ctx:
+                    self.sf.main()
+            self.assertEqual(ctx.exception.code, 0)
+            self.assertTrue(os.path.isfile(os.path.join(dest, 'HDFC Bank', 'h.txt')))
+            self.assertFalse([f for f in tree_state(dest) if f.startswith('Statement Finder report')], 'no report in headless mode')
+        with mock.patch.object(sys, 'argv', ['sf', '--headless', src]):              # no destination: Downloads
             with self.assertRaises(SystemExit) as ctx:
                 self.sf.main()
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertTrue(os.path.isfile(os.path.join(self.d, 'Downloads', 'Statement Finder', 'HDFC Bank', 'h.txt')))
+        for bad in (['sf', '--headless', src, src], ['sf', '--headless', os.path.join(self.d, 'nope')]):
+            with mock.patch.object(sys, 'argv', bad):
+                with self.assertRaises(SystemExit) as ctx:
+                    self.sf.main()
             self.assertEqual(ctx.exception.code, 2)
+
+
+# ------------------------------------------------------------------------------------------------ the headless exe
+class Headless(unittest.TestCase):
+    def setUp(self):
+        import headless as hl
+        self.hl = hl
+        self.d = tempfile.mkdtemp(prefix='sf_hl_')
+        self.patches = [mock.patch.object(hl, 'SETTINGS_DIR', os.path.join(self.d, 'cfg')),
+                        mock.patch.object(hl, 'CRASH_FILE', os.path.join(self.d, 'cfg', 'crash.log')),
+                        mock.patch.object(hl, 'downloads_folder', lambda: os.path.join(self.d, 'Downloads'))]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def main(self, *args):
+        with mock.patch.object(sys, 'argv', ['Statement Finder Headless.exe', *args]):
+            with self.assertRaises(SystemExit) as ctx:
+                self.hl.main()
+        return ctx.exception.code
+
+    def test_double_clicked_it_searches_every_drive(self):
+        c, e = os.path.join(self.d, 'C'), os.path.join(self.d, 'E')
+        write(os.path.join(c, 'docs', 'h.txt'), statement('hdfc'))
+        write(os.path.join(e, 'old', 's.rpt'), statement('sbi'))
+        write(os.path.join(e, 'copy', 'h.txt'), statement('hdfc'))                 # the same file on another drive
+        with mock.patch.object(self.hl, 'fixed_drives', lambda: [c, e]):
+            self.assertEqual(self.main(), 0)
+        out = os.path.join(self.d, 'Downloads', 'Statement Finder')
+        self.assertEqual(sorted(k.replace('\\', '/') for k in tree_state(out)), ['HDFC Bank/h.txt', 'State Bank of India/s.rpt'])
+
+    def test_a_folder_and_a_destination_can_be_given(self):
+        src, dest = os.path.join(self.d, 'src'), os.path.join(self.d, 'out')
+        write(os.path.join(src, 'h.txt'), statement('hdfc'))
+        self.assertEqual(self.main(src, dest), 0)
+        self.assertEqual(list(tree_state(dest)), [os.path.join('HDFC Bank', 'h.txt')])
+        self.assertEqual(self.main(os.path.join(self.d, 'nope')), 2)
+        self.assertEqual(self.main(src, src), 2)
+
+    def test_fixed_drives_are_real_folders(self):
+        drives = self.hl.fixed_drives()
+        self.assertTrue(drives)
+        self.assertTrue(all(os.path.isdir(x) for x in drives))
 
 
 if __name__ == '__main__':

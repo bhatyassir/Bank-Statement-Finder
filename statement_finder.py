@@ -1,9 +1,11 @@
-"""Statement Finder: finds bank statements hidden in a folder and copies them, bank by bank, into another folder.
+"""Statement Finder: finds bank statements in a folder and copies them, bank by bank, into another folder.
 
-    Double-click "Statement Finder.bat", or run:   python statement_finder.py
+    Window:   double-click "Statement Finder.exe" (or "Statement Finder.bat"), pick the folder to search, and it starts.
+              The copies go to Downloads\\Statement Finder unless you choose another folder.
+    Silent:   "Statement Finder Headless.exe" (see headless.py), or "Statement Finder.exe" --headless [<folder> [<copy into>]]
 
 Your originals are never moved, renamed or changed: files are only copied.
-The engine is in finder_core.py. This file is only the window.
+The engine is in finder_core.py. This file is only the window and the silent mode.
 """
 import json
 import multiprocessing as mp
@@ -17,11 +19,18 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import finder_core as core
+import headless as hl
 
 APP_NAME = 'Statement Finder'
-SETTINGS_DIR = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'StatementFinder')
+SETTINGS_DIR = hl.SETTINGS_DIR
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, 'settings.json')
-CRASH_FILE = os.path.join(SETTINGS_DIR, 'crash.log')
+# next to this file when run from source; unpacked into sys._MEIPASS inside the built exe
+ICON_FILE = os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__))), 'assets', 'icon.ico')
+
+C = {'bg': '#f4f5f7', 'card': '#ffffff', 'line': '#e3e5e8', 'text': '#1f2328', 'muted': '#6a737d',
+     'accent': '#2563eb', 'accent_dark': '#1d4ed8', 'accent_off': '#a9bff0', 'sure': '#15803d', 'maybe': '#b45309',
+     'error': '#b91c1c'}
+FONT = 'Segoe UI'
 
 
 def nice_time(seconds):
@@ -35,10 +44,20 @@ def nice_time(seconds):
     return f'{h} h {m:02d} min'
 
 
+def short_path(path, n=64):
+    """Shortens a long path in the middle so the start (drive) and the end (folder name) stay visible."""
+    return path if len(path) <= n else path[:n // 2 - 2] + ' ... ' + path[-(n // 2 - 3):]
+
+
 class App:
-    def __init__(self, root):
+    def __init__(self, root, ask_on_start=True):
         self.root = root
         root.title(APP_NAME)
+        root.configure(bg=C['bg'])
+        try:                                                          # the logo in the title bar and taskbar
+            root.iconbitmap(default=ICON_FILE)
+        except tk.TclError:
+            pass
         self.events = queue.Queue()
         self.stop = threading.Event()
         self.thread = None
@@ -48,146 +67,153 @@ class App:
         self.sure = self.not_sure = self.copied = 0
         self.last_report = ''
         self.active_source = ''
-        self.active_dry = False
+        self.source = tk.StringVar()
+        self.dest = tk.StringVar(value=hl.default_output())
+        self._load_settings()
         self._style()
         self._build()
-        self._load_settings()
         self.root.protocol('WM_DELETE_WINDOW', self._close)
-        # the window is as big as its content needs (text is larger on a scaled screen), but never bigger than the screen
         root.update_idletasks()
         scale = root.winfo_fpixels('1i') / 96.0
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        w = min(max(root.winfo_reqwidth(), int(940 * scale)), sw - 20)
-        h = min(root.winfo_reqheight() + 8, sh - int(90 * scale))
-        root.minsize(min(w, int(820 * scale)), min(h, int(640 * scale)))
+        w = min(max(root.winfo_reqwidth(), int(720 * scale)), sw - 20)
+        h = min(max(root.winfo_reqheight(), int(540 * scale)), sh - int(90 * scale))
+        root.minsize(min(w, int(620 * scale)), min(h, int(460 * scale)))
         root.geometry(f'{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 4)}')
         self._poll()
+        if ask_on_start:
+            root.after(150, self._pick_and_start)
 
     # ------------------------------------------------------------------------------------------------- look
     def _style(self):
         st = ttk.Style()
-        if 'vista' in st.theme_names():
-            st.theme_use('vista')
-        elif 'clam' in st.theme_names():
-            st.theme_use('clam')
-        self.font = ('Segoe UI', 10)
-        st.configure('.', font=self.font)
-        st.configure('Title.TLabel', font=('Segoe UI', 18, 'bold'))
-        st.configure('Sub.TLabel', foreground='#555555')
-        st.configure('Hint.TLabel', foreground='#666666', font=('Segoe UI', 9))
-        st.configure('Go.TButton', font=('Segoe UI', 11, 'bold'), padding=(18, 7))
-        st.configure('TButton', padding=(10, 5))
-        st.configure('Treeview', rowheight=24)
-        st.configure('Treeview.Heading', font=('Segoe UI', 10, 'bold'))
+        st.theme_use('clam')
+        st.configure('.', background=C['bg'], foreground=C['text'], font=(FONT, 10))
+        st.configure('TFrame', background=C['bg'])
+        st.configure('Card.TFrame', background=C['card'])
+        st.configure('Title.TLabel', font=(FONT, 17, 'bold'))
+        st.configure('Sub.TLabel', foreground=C['muted'])
+        st.configure('Status.TLabel', font=(FONT, 10))
+        st.configure('Count.TLabel', foreground=C['muted'], font=(FONT, 9))
+        st.configure('Key.TLabel', background=C['card'], foreground=C['muted'], font=(FONT, 9))
+        st.configure('Path.TLabel', background=C['card'], font=(FONT, 10))
+        flat = {'borderwidth': 0, 'relief': 'flat'}
+        st.configure('Accent.TButton', background=C['accent'], foreground='#ffffff', font=(FONT, 11, 'bold'),
+                     padding=(26, 9), bordercolor=C['accent'], lightcolor=C['accent'], darkcolor=C['accent'],
+                     focuscolor=C['accent'], **flat)
+        st.map('Accent.TButton', background=[('disabled', C['accent_off']), ('pressed', C['accent_dark']), ('active', C['accent_dark'])],
+               foreground=[('disabled', '#ffffff')])
+        st.configure('Plain.TButton', background=C['card'], foreground=C['text'], padding=(14, 7), bordercolor=C['line'],
+                     lightcolor=C['card'], darkcolor=C['card'], focuscolor=C['card'])
+        st.map('Plain.TButton', background=[('active', '#eef1f5')], foreground=[('disabled', '#b4b9bf')])
+        st.configure('Link.TButton', background=C['card'], foreground=C['accent'], padding=(6, 0), bordercolor=C['card'],
+                     lightcolor=C['card'], darkcolor=C['card'], focuscolor=C['card'], **flat)
+        st.map('Link.TButton', background=[('active', C['card'])], foreground=[('active', C['accent_dark']), ('disabled', '#b4b9bf')])
+        st.configure('Details.TButton', background=C['bg'], foreground=C['muted'], padding=(0, 0), bordercolor=C['bg'],
+                     lightcolor=C['bg'], darkcolor=C['bg'], focuscolor=C['bg'], font=(FONT, 9), **flat)
+        st.map('Details.TButton', background=[('active', C['bg'])], foreground=[('active', C['text'])])
+        st.configure('Thin.Horizontal.TProgressbar', troughcolor=C['line'], background=C['accent'], bordercolor=C['line'],
+                     lightcolor=C['accent'], darkcolor=C['accent'], thickness=6)
+        st.configure('Treeview', background=C['card'], fieldbackground=C['card'], foreground=C['text'], rowheight=26,
+                     bordercolor=C['card'], lightcolor=C['card'], darkcolor=C['card'], borderwidth=0)
+        st.map('Treeview', background=[('selected', '#e8effd')], foreground=[('selected', C['text'])])
+        st.configure('Treeview.Heading', background=C['card'], foreground=C['muted'], font=(FONT, 9, 'bold'), relief='flat',
+                     bordercolor=C['line'], lightcolor=C['card'], darkcolor=C['card'])
+        st.map('Treeview.Heading', background=[('active', C['card'])])
+        st.configure('Vertical.TScrollbar', background=C['line'], troughcolor=C['card'], bordercolor=C['card'], arrowcolor=C['muted'],
+                     lightcolor=C['line'], darkcolor=C['line'])
+
+    def _card(self, parent, **pack):
+        f = tk.Frame(parent, bg=C['card'], highlightbackground=C['line'], highlightcolor=C['line'], highlightthickness=1)
+        f.pack(**pack)
+        return f
 
     def _build(self):
-        pad = {'padx': 14}
-        outer = ttk.Frame(self.root)
+        outer = ttk.Frame(self.root, padding=(20, 16, 20, 14))
         outer.pack(fill='both', expand=True)
-        ttk.Label(outer, text='Statement Finder', style='Title.TLabel').pack(anchor='w', padx=14, pady=(12, 0))
-        ttk.Label(outer, text='Looks through a folder and everything under it for bank statements, and copies them into one '
-                              'folder per bank.', style='Sub.TLabel').pack(anchor='w', padx=14, pady=(0, 8))
+        ttk.Label(outer, text=APP_NAME, style='Title.TLabel').pack(anchor='w')
+        ttk.Label(outer, text='Finds bank statements and copies them into one folder per bank. Originals are never changed.',
+                  style='Sub.TLabel').pack(anchor='w', pady=(0, 12))
 
-        # 1. folders
-        box = ttk.LabelFrame(outer, text=' 1. Folders ')
-        box.pack(fill='x', **pad)
-        box.columnconfigure(1, weight=1)
-        self.source = tk.StringVar()
-        self.dest = tk.StringVar()
-        for r, (label, var, cmd) in enumerate((('Look in:', self.source, self._browse_source), ('Copy to:', self.dest, self._browse_dest))):
-            ttk.Label(box, text=label, width=9).grid(row=r, column=0, sticky='w', padx=(10, 4), pady=6)
-            ttk.Entry(box, textvariable=var).grid(row=r, column=1, sticky='ew', pady=6)
-            ttk.Button(box, text='Browse...', command=cmd).grid(row=r, column=2, padx=10, pady=6)
-        ttk.Label(box, text='Every sub-folder is searched. Your originals are never moved or changed: files are only copied.',
-                  style='Hint.TLabel').grid(row=2, column=0, columnspan=3, sticky='w', padx=10, pady=(0, 8))
+        # the two folders
+        card = self._card(outer, fill='x')
+        card.columnconfigure(1, weight=1)
+        self.source_lbl, self.dest_lbl = tk.StringVar(), tk.StringVar()
+        self.source_btn = self.dest_btn = None
+        for r, (key, var, cmd) in enumerate((('SEARCH', self.source_lbl, self._browse_source),
+                                             ('COPY TO', self.dest_lbl, self._browse_dest))):
+            ttk.Label(card, text=key, style='Key.TLabel', width=9).grid(row=r, column=0, sticky='w', padx=(14, 6), pady=(10 if r == 0 else 2, 10 if r else 2))
+            ttk.Label(card, textvariable=var, style='Path.TLabel').grid(row=r, column=1, sticky='w', pady=(10 if r == 0 else 2, 10 if r else 2))
+            btn = ttk.Button(card, text='Change', style='Link.TButton', command=cmd, cursor='hand2')
+            btn.grid(row=r, column=2, padx=(6, 10))
+            if r == 0:
+                self.source_btn = btn
+            else:
+                self.dest_btn = btn
+        self.source.trace_add('write', lambda *_: self.source_lbl.set(short_path(self.source.get()) or 'No folder chosen yet'))
+        self.dest.trace_add('write', lambda *_: self.dest_lbl.set(short_path(self.dest.get())))
+        self.source_lbl.set(short_path(self.source.get()) or 'No folder chosen yet')
+        self.dest_lbl.set(short_path(self.dest.get()))
 
-        # 2. options
-        opt = ttk.LabelFrame(outer, text=' 2. What to look for ')
-        opt.pack(fill='x', padx=14, pady=(8, 0))
-        self.kind_vars = {}
-        row = ttk.Frame(opt)
-        row.pack(fill='x', padx=10, pady=(8, 2))
-        ttk.Label(row, text='File types:').pack(side='left', padx=(0, 10))
-        for key in ('pdf', 'word', 'text'):
-            v = tk.BooleanVar(value=True)
-            self.kind_vars[key] = v
-            ttk.Checkbutton(row, text=core.FILE_TYPE_NAMES[key], variable=v).pack(side='left', padx=(0, 14))
-        self.not_sure_var = tk.BooleanVar(value=True)
-        self.system_var = tk.BooleanVar(value=True)
-        self.dry_var = tk.BooleanVar(value=False)
-        for var, text in ((self.not_sure_var, "Also copy the ones I am not sure about (they go in a \"(not sure)\" folder inside the bank's folder)"),
-                          (self.system_var, 'Skip Windows, program and cache folders'),
-                          (self.dry_var, 'Scan only: show what would be copied, but copy nothing')):
-            ttk.Checkbutton(opt, text=text, variable=var).pack(anchor='w', padx=10, pady=1)
-        row = ttk.Frame(opt)
-        row.pack(fill='x', padx=10, pady=(6, 8))
-        cpu = os.cpu_count() or 4
-        self.workers = tk.IntVar(value=cpu)
-        self.timeout = tk.IntVar(value=60)
-        ttk.Label(row, text='Read').pack(side='left')
-        ttk.Spinbox(row, from_=1, to=64, width=4, textvariable=self.workers).pack(side='left', padx=6)
-        ttk.Label(row, text=f'files at the same time (this PC has {cpu} processor threads)').pack(side='left')
-        ttk.Label(row, text='      Give up on a file after').pack(side='left')
-        ttk.Spinbox(row, from_=10, to=600, increment=10, width=5, textvariable=self.timeout).pack(side='left', padx=6)
-        ttk.Label(row, text='seconds').pack(side='left')
-
-        # 3. go
+        # action row
         go = ttk.Frame(outer)
-        go.pack(fill='x', padx=14, pady=10)
-        self.start_btn = ttk.Button(go, text='Find statements', style='Go.TButton', command=self._start)
-        self.start_btn.pack(side='left')
-        self.stop_btn = ttk.Button(go, text='Stop', command=self._stop, state='disabled')
-        self.stop_btn.pack(side='left', padx=8)
-        self.open_btn = ttk.Button(go, text='Open the copies folder', command=self._open_dest, state='disabled')
+        go.pack(fill='x', pady=(14, 10))
+        self.go_btn = ttk.Button(go, text='Start search', style='Accent.TButton', command=self._go, cursor='hand2')
+        self.go_btn.pack(side='left')
+        self.open_btn = ttk.Button(go, text='Open folder', style='Plain.TButton', command=self._open_dest, state='disabled')
         self.open_btn.pack(side='right')
-        self.report_btn = ttk.Button(go, text='Open the report', command=self._open_report, state='disabled')
+        self.report_btn = ttk.Button(go, text='Open report', style='Plain.TButton', command=self._open_report, state='disabled')
         self.report_btn.pack(side='right', padx=8)
 
-        self.bar = ttk.Progressbar(outer, mode='determinate')
-        self.bar.pack(fill='x', padx=14)
-        self.status = tk.StringVar(value='Choose the two folders and press "Find statements".')
-        ttk.Label(outer, textvariable=self.status).pack(anchor='w', padx=14, pady=(6, 0))
+        self.bar = ttk.Progressbar(outer, mode='determinate', style='Thin.Horizontal.TProgressbar')
+        self.bar.pack(fill='x')
+        self.status = tk.StringVar(value='Choose the folder to search.')
+        ttk.Label(outer, textvariable=self.status, style='Status.TLabel', wraplength=900, justify='left').pack(anchor='w', pady=(8, 0))
         self.counter = tk.StringVar(value='')
-        ttk.Label(outer, textvariable=self.counter, style='Hint.TLabel').pack(anchor='w', padx=14)
+        ttk.Label(outer, textvariable=self.counter, style='Count.TLabel').pack(anchor='w')
 
         # results by bank
-        res = ttk.LabelFrame(outer, text=' Found, by bank ')
-        res.pack(fill='x', padx=14, pady=(8, 0))
-        cols = ('bank', 'sure', 'maybe')
-        self.tree = ttk.Treeview(res, columns=cols, show='headings', height=5)
-        self.tree.heading('bank', text='Bank')
-        self.tree.heading('sure', text='Statements')
-        self.tree.heading('maybe', text='Not sure')
-        self.tree.column('bank', width=420, anchor='w')
-        self.tree.column('sure', width=110, anchor='e')
-        self.tree.column('maybe', width=110, anchor='e')
+        res = self._card(outer, fill='both', expand=True, pady=(10, 0))
+        self.tree = ttk.Treeview(res, columns=('bank', 'sure', 'maybe'), show='headings', height=6)
+        scale = self.root.winfo_fpixels('1i') / 96.0
+        for col, text, width, anchor in (('bank', 'BANK', 360, 'w'), ('sure', 'SURE', 110, 'e'), ('maybe', 'NOT SURE', 110, 'e')):
+            self.tree.heading(col, text=text, anchor=anchor)
+            self.tree.column(col, width=int(width * scale), minwidth=int(width * scale) if col != 'bank' else 120,
+                             anchor=anchor, stretch=(col == 'bank'))
+        self.tree.tag_configure('total', font=(FONT, 10, 'bold'))
         sb = ttk.Scrollbar(res, orient='vertical', command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side='left', fill='x', expand=True, padx=(8, 0), pady=8)
-        sb.pack(side='left', fill='y', pady=8, padx=(0, 8))
+        self.tree.pack(side='left', fill='both', expand=True, padx=(10, 0), pady=8)
+        sb.pack(side='left', fill='y', pady=8, padx=(0, 6))
 
-        # log
-        logf = ttk.LabelFrame(outer, text=' What was found ')
-        logf.pack(fill='both', expand=True, padx=14, pady=(8, 0))
-        self.log = tk.Text(logf, height=8, wrap='none', state='disabled', font=('Consolas', 9), background='#fbfbfb', relief='flat')
-        ys = ttk.Scrollbar(logf, orient='vertical', command=self.log.yview)
-        xs = ttk.Scrollbar(logf, orient='horizontal', command=self.log.xview)
-        self.log.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
-        logf.rowconfigure(0, weight=1)
-        logf.columnconfigure(0, weight=1)
-        self.log.grid(row=0, column=0, sticky='nsew', padx=(8, 0), pady=(8, 0))
-        ys.grid(row=0, column=1, sticky='ns', pady=(8, 0), padx=(0, 8))
-        xs.grid(row=1, column=0, sticky='ew', padx=(8, 0), pady=(0, 8))
-        self.log.tag_configure('sure', foreground='#0b5d1e')
-        self.log.tag_configure('maybe', foreground='#9a5b00')
-        self.log.tag_configure('locked', foreground='#555555')
-        self.log.tag_configure('error', foreground='#b00020')
+        # details (each file found), folded away until asked for
+        self.details_btn = ttk.Button(outer, text='Show details', style='Details.TButton', command=self._toggle_details, cursor='hand2')
+        self.details_btn.pack(anchor='w', pady=(8, 0))
+        self.details = self._card(outer, fill='both', expand=True, pady=(4, 0))
+        self.log = tk.Text(self.details, height=8, wrap='none', state='disabled', font=('Consolas', 9), background=C['card'],
+                           foreground=C['text'], relief='flat', borderwidth=0, padx=8, pady=6)
+        ys = ttk.Scrollbar(self.details, orient='vertical', command=self.log.yview)
+        self.log.configure(yscrollcommand=ys.set)
+        self.log.pack(side='left', fill='both', expand=True)
+        ys.pack(side='left', fill='y')
+        for tag in ('sure', 'maybe', 'error'):
+            self.log.tag_configure(tag, foreground=C[tag])
+        self.log.tag_configure('note', foreground=C['muted'])
+        self.details.pack_forget()
 
         readers = core.available_readers()
-        bits = [f'{k}: {v}' if v else f'{k}: NOT INSTALLED' for k, v in readers.items()]
         missing = [k for k, v in readers.items() if not v]
-        ttk.Label(outer, text='Readers  ' + '   '.join(bits), style='Hint.TLabel',
-                  foreground='#b00020' if missing else '#666666').pack(anchor='w', padx=14, pady=(4, 8))
+        if missing:
+            ttk.Label(outer, text='Not installed: ' + ', '.join(missing) + ' reader. Those files are skipped.',
+                      foreground=C['error'], font=(FONT, 9)).pack(anchor='w', pady=(6, 0))
+
+    def _toggle_details(self):
+        if self.details.winfo_ismapped():
+            self.details.pack_forget()
+            self.details_btn.configure(text='Show details')
+        else:
+            self.details.pack(fill='both', expand=True, pady=(4, 0))
+            self.details_btn.configure(text='Hide details')
 
     # ------------------------------------------------------------------------------------------------- settings
     def _load_settings(self):
@@ -196,49 +222,48 @@ class App:
                 s = json.load(f)
         except (OSError, ValueError):
             return
-        self.source.set(s.get('source', ''))
-        self.dest.set(s.get('dest', ''))
-        saved_kinds = [k for k in s.get('kinds', list(self.kind_vars)) if k in self.kind_vars]
-        if not saved_kinds:
-            saved_kinds = list(self.kind_vars)
-        for k, v in self.kind_vars.items():
-            v.set(k in saved_kinds)
-        self.not_sure_var.set(s.get('include_not_sure', True))
-        self.system_var.set(s.get('skip_system', True))
-        if s.get('timeout'):
-            self.timeout.set(int(s['timeout']))
-
-    @staticmethod
-    def _safe_int(var, default, lo, hi=None):
-        """Reads an IntVar Spinbox value, falling back to `default` if cleared or invalid."""
-        try:
-            n = int(var.get())
-        except (tk.TclError, ValueError, TypeError):
-            n = default
-        return max(lo, min(hi, n) if hi is not None else n)
+        if isinstance(s.get('source'), str):
+            self.source.set(s['source'])
+        if isinstance(s.get('dest'), str) and s['dest'].strip():
+            self.dest.set(s['dest'])
 
     def _save_settings(self):
         try:
             os.makedirs(SETTINGS_DIR, exist_ok=True)
             with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
-                json.dump({'source': self.source.get(), 'dest': self.dest.get(),
-                           'kinds': [k for k, v in self.kind_vars.items() if v.get()],
-                           'include_not_sure': self.not_sure_var.get(),
-                           'skip_system': self.system_var.get(),
-                           'timeout': self._safe_int(self.timeout, 60, 10)}, f, indent=1)
+                json.dump({'source': self.source.get(), 'dest': self.dest.get()}, f, indent=1)
         except OSError:
             pass
 
     # ------------------------------------------------------------------------------------------------- buttons
-    def _browse_source(self):
-        d = filedialog.askdirectory(title='Folder to look in', initialdir=self.source.get() or None, mustexist=True)
+    def _ask_source(self):
+        start = self.source.get() if os.path.isdir(self.source.get()) else os.path.expanduser('~')
+        d = filedialog.askdirectory(parent=self.root, title='Choose the folder to search for statements', initialdir=start, mustexist=True)
         if d:
             self.source.set(os.path.normpath(d))
+        return bool(d)
+
+    def _pick_and_start(self):
+        if not self.running and self._ask_source():
+            self._start()
+
+    def _browse_source(self):
+        self._ask_source()
 
     def _browse_dest(self):
-        d = filedialog.askdirectory(title='Folder to copy the statements into', initialdir=self.dest.get() or None)
+        start = self.dest.get() if os.path.isdir(self.dest.get()) else hl.downloads_folder()
+        d = filedialog.askdirectory(parent=self.root, title='Folder to copy the statements into', initialdir=start)
         if d:
             self.dest.set(os.path.normpath(d))
+            self._save_settings()
+
+    def _go(self):
+        if self.running:
+            self._stop()
+        elif not self.source.get().strip():
+            self._pick_and_start()
+        else:
+            self._start()
 
     def _open(self, path):
         try:
@@ -256,40 +281,24 @@ class App:
 
     def _set_running(self, running):
         self.running = running
-        self.start_btn.configure(state='disabled' if running else 'normal')
-        self.stop_btn.configure(state='normal' if running else 'disabled')
+        self.go_btn.configure(text='Stop' if running else 'Start search', state='normal')
+        for b in (self.source_btn, self.dest_btn):
+            b.configure(state='disabled' if running else 'normal')
 
     def _start(self):
-        source, dest = self.source.get().strip().strip('"'), self.dest.get().strip().strip('"')
+        source = self.source.get().strip().strip('"')
+        dest = self.dest.get().strip().strip('"') or hl.default_output()
         if not source or not os.path.isdir(source):
-            messagebox.showwarning(APP_NAME, 'Choose the folder to look in.')
+            messagebox.showwarning(APP_NAME, 'Choose the folder to search.')
             return
-        if not dest:
-            messagebox.showwarning(APP_NAME, 'Choose the folder to copy the statements into.')
+        if hl.same_folder(source, dest):
+            messagebox.showwarning(APP_NAME, 'The folder to search and the folder to copy into are the same. Choose another "Copy to" folder.')
             return
-        if os.path.normcase(os.path.abspath(source)) == os.path.normcase(os.path.abspath(dest)):
-            messagebox.showwarning(APP_NAME, 'The two folders are the same. Choose a different folder to copy into.')
-            return
-        kinds = tuple(k for k, v in self.kind_vars.items() if v.get())
-        if not kinds:
-            messagebox.showwarning(APP_NAME, 'Tick at least one file type.')
-            return
-        if os.path.dirname(os.path.abspath(source).rstrip('\\/')) == os.path.abspath(source).rstrip('\\/') or \
-                os.path.splitdrive(os.path.abspath(source))[1] in ('\\', '/'):
-            if not messagebox.askokcancel(APP_NAME, 'You chose a whole drive. This can take a long time.\n\nContinue?'):
-                return
+        source, dest = os.path.normpath(source), os.path.normpath(dest)
         self.source.set(source)
         self.dest.set(dest)
-        workers = self._safe_int(self.workers, os.cpu_count() or 4, 1, 64)
-        timeout = self._safe_int(self.timeout, 60, 10)
-        self.workers.set(workers)
-        self.timeout.set(timeout)
         self.active_source = source
-        self.active_dry = self.dry_var.get()
         self._save_settings()
-        opts = {'kinds': kinds, 'include_not_sure': self.not_sure_var.get(),
-                'skip_system': self.system_var.get(), 'dry_run': self.active_dry,
-                'workers': workers, 'timeout': timeout}
         self.stop.clear()
         self.result = None
         self.counts = {}
@@ -304,7 +313,7 @@ class App:
         self.status.set('Starting ...')
         self.counter.set('')
         self._set_running(True)
-        self.thread = threading.Thread(target=self._work, args=(source, dest, opts), daemon=True)
+        self.thread = threading.Thread(target=self._work, args=(source, dest, {}), daemon=True)
         self.thread.start()
 
     def _work(self, source, dest, opts):
@@ -315,7 +324,7 @@ class App:
 
     def _stop(self):
         self.stop.set()
-        self.stop_btn.configure(state='disabled')
+        self.go_btn.configure(state='disabled', text='Stopping ...')
         self.status.set('Stopping ...')
 
     def _close(self):
@@ -324,6 +333,7 @@ class App:
                 return
             self.stop.set()
         self._save_settings()
+        self.cancel_poll()
         self.root.destroy()
 
     # ------------------------------------------------------------------------------------------------- events
@@ -333,7 +343,13 @@ class App:
                 self._handle(self.events.get_nowait())
         except queue.Empty:
             pass
-        self.root.after(100, self._poll)
+        self.poll_id = self.root.after(100, self._poll)
+
+    def cancel_poll(self):
+        try:
+            self.root.after_cancel(self.poll_id)
+        except (tk.TclError, AttributeError):
+            pass
 
     def _log_clear(self):
         self.log.configure(state='normal')
@@ -358,12 +374,7 @@ class App:
             self.tree.insert('', 'end', iid=bank, values=(bank, c[0], c[1]))
 
     def _counter(self):
-        parts = [f'Statements: {self.sure:,}', f'Not sure: {self.not_sure:,}']
-        if self.active_dry:
-            parts.append(f'Would copy: {self.copied:,}')
-        else:
-            parts.append(f'Copied: {self.copied:,}')
-        self.counter.set('   '.join(parts))
+        self.counter.set(f'Statements {self.sure:,}   ·   Not sure {self.not_sure:,}   ·   Copied {self.copied:,}')
 
     def _handle(self, ev):
         kind = ev[0]
@@ -378,19 +389,14 @@ class App:
         elif kind == 'progress':
             _k, done, total, name = ev
             self.bar.configure(value=done)
-            self.status.set(f'Reading file {done:,} of {total:,}:  {name}')
+            self.status.set(f'Reading {done:,} of {total:,}   {name}')
         elif kind == 'found':
             self._found(ev[1])
         elif kind == 'error':
             self._finish_ui()
             self._log(ev[1], 'error')
-            try:
-                os.makedirs(SETTINGS_DIR, exist_ok=True)
-                with open(CRASH_FILE, 'a', encoding='utf-8') as f:
-                    f.write(time.strftime('%Y-%m-%d %H:%M:%S') + '\n' + ev[1] + '\n')
-            except OSError:
-                pass
-            messagebox.showerror(APP_NAME, 'Something went wrong. The details are in the box at the bottom and in\n' + CRASH_FILE)
+            hl.log_crash(ev[1])
+            messagebox.showerror(APP_NAME, 'Something went wrong. The details are under "Show details" and in\n' + hl.CRASH_FILE)
         elif kind == 'done':
             self._done(ev[1])
 
@@ -409,12 +415,11 @@ class App:
             else:
                 self.not_sure += 1
                 self._tree_update(bank, maybe=1)
-            if act in ('copied', 'would copy'):
+            if act == 'copied':
                 self.copied += 1
-            tag = 'sure' if v == 'statement' else 'maybe'
             label = bank + (' (card)' if r.get('kind') == 'card' else '') + ('' if v == 'statement' else ' - not sure')
-            note = '' if act in ('copied', 'would copy', '') else f'   [{act}]'
-            self._log(f'{label:<38} {rel}{note}', tag)
+            note = '' if act in ('copied', '') else f'   [{act}]'
+            self._log(f'{label:<38} {rel}{note}', 'sure' if v == 'statement' else 'maybe')
         else:
             self._log(f'{"Could not be read":<38} {rel}   [{r.get("error", "")}]', 'error')
         self._counter()
@@ -431,43 +436,34 @@ class App:
         total_bank = s['statements'] + s['not_sure']
         if s['files'] and not s['stopped']:
             self.bar.configure(value=self.bar['maximum'])
-        if s['stopped']:
-            head = 'Stopped.'
-        else:
-            head = 'Finished.'
+        head = 'Stopped.' if s['stopped'] else 'Done.'
         if not s['files']:
-            self.status.set(f'{head} No files of the chosen types were found in that folder.')
+            self.status.set(f'{head} No PDF, Word or text files in that folder.')
         else:
-            verb = 'would be copied' if s['dry_run'] else 'copied'
-            self.status.set(f'{head} Looked at {s["read"]:,} of {s["files"]:,} files in {nice_time(s["seconds"])}. '
-                            f'{total_bank:,} look like bank statements ({s["statements"]:,} sure, {s["not_sure"]:,} not sure); '
-                            f'{s["copied"]:,} {verb}.' + (f' {s["duplicates"]:,} identical files were copied once.' if s['duplicates'] else ''))
+            self.status.set(f'{head} {total_bank:,} statements found in {s["read"]:,} of {s["files"]:,} files '
+                            f'({nice_time(s["seconds"])}); {s["copied"]:,} copied.'
+                            + (f' {s["duplicates"]:,} identical files copied once.' if s['duplicates'] else ''))
         if self.counts:
             ts, tm = sum(c[0] for c in self.counts.values()), sum(c[1] for c in self.counts.values())
             self.tree.insert('', 'end', iid='__total__', values=('All banks', ts, tm), tags=('total',))
-            self.tree.tag_configure('total', font=('Segoe UI', 10, 'bold'))
         extra = []
         if s['locked'] or s['scanned']:
             extra.append(f'skipped {s["locked"]:,} password-protected and {s["scanned"]:,} scanned PDFs')
         if s['unreadable']:
-            extra.append(f'{s["unreadable"]:,} files could not be read (see the report)')
+            extra.append(f'{s["unreadable"]:,} files could not be read')
         if s['folder_problems']:
             extra.append(f'{len(s["folder_problems"]):,} folders or files could not be opened')
         if extra:
-            self._log('Also: ' + '; '.join(extra) + '.', 'locked')
+            self._log('Also: ' + '; '.join(extra) + '.', 'note')
         self._counter()
-        self.open_btn.configure(state='normal' if (not s['dry_run'] and os.path.isdir(s['dest'])) else 'disabled')
+        self.open_btn.configure(state='normal' if os.path.isdir(s['dest']) else 'disabled')
         self.report_btn.configure(state='normal' if self.last_report else 'disabled')
 
 
 def main():
     mp.freeze_support()
-    if len(sys.argv) >= 4 and sys.argv[1] == '--run':
-        source, dest = sys.argv[2], sys.argv[3]
-        if not os.path.isdir(source) or os.path.normcase(os.path.abspath(source)) == os.path.normcase(os.path.abspath(dest)):
-            sys.exit(2)
-        core.run(source, dest, {'dry_run': '--scan-only' in sys.argv[4:]}, lambda _ev: None, threading.Event())
-        return
+    if len(sys.argv) >= 2 and sys.argv[1] in ('--headless', '--run'):
+        sys.exit(hl.headless(sys.argv[2:]))
     try:                                                              # sharp text on a high-resolution screen
         import ctypes
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
@@ -479,12 +475,7 @@ def main():
         root.mainloop()
     except Exception:
         text = traceback.format_exc()
-        try:
-            os.makedirs(SETTINGS_DIR, exist_ok=True)
-            with open(CRASH_FILE, 'a', encoding='utf-8') as f:
-                f.write(time.strftime('%Y-%m-%d %H:%M:%S') + '\n' + text + '\n')
-        except OSError:
-            pass
+        hl.log_crash(text)
         messagebox.showerror(APP_NAME, 'The program stopped unexpectedly.\n\n' + text[-900:])
 
 
